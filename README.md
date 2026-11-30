@@ -1,1 +1,200 @@
 # gara_go_lib
+
+Go client library (`package gara`) for connecting backend applications to a **Gara** server over its internal WebSocket tunnel (`/__register/{application_name}`) and handling tunneled HTTP/HTTPS requests.
+
+## How It Works
+
+1. The **Gara** server listens for public HTTP/HTTPS traffic and runs an internal WebSocket registration server (default port `11806`).
+2. Your Go application creates a `gara.Client` with an `AppName` (for example, `"billing"`) and calls `client.Run(ctx)`.
+3. The client opens a persistent WebSocket connection to `<ServerWSURL>/__register/<AppName>` and automatically reconnects with exponential backoff if the connection drops.
+4. When the Gara server receives an HTTP/HTTPS request at `/<AppName>/<path>`, it strips the `/<AppName>` prefix and forwards the request metadata and body over the WebSocket tunnel to a registered client worker.
+5. Your `gara.Handler` processes the `*gara.IncomingRequest` and writes a buffered or streaming response via `*gara.ResponseWriter`, which Gara streams back to the original HTTP caller.
+
+For example, an external request to:
+
+```text
+POST https://<gara-host>/billing/invoices?status=open
+```
+
+is delivered to the `"billing"` client handler as:
+
+- `req.AppName` = `"billing"`
+- `req.Method` = `"POST"`
+- `req.Path` = `"/invoices"` (requests to `/billing` arrive as `"/"`)
+- `req.Query` = `"status=open"`
+- `req.Headers` = forwarded HTTP headers
+- `req.Body` = raw request body bytes
+
+## Requirements
+
+- Go 1.23+
+- A running **Gara** server with its internal WebSocket registration port reachable from your application
+
+## Quick Start
+
+```go
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"gara"
+)
+
+func handleRequest(ctx context.Context, req *gara.IncomingRequest, w *gara.ResponseWriter) {
+	switch req.Path {
+	// 1. Standard JSON response (buffered automatically for small payloads)
+	case "/ping":
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"app":     req.AppName,
+			"method":  req.Method,
+			"path":    req.Path,
+			"query":   req.Query,
+			"bodyLen": len(req.Body),
+		})
+
+	// 2. Incremental streaming response (e.g., NDJSON / SSE)
+	case "/stream":
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		if err := w.Flush(); err != nil {
+			log.Printf("flush headers error: %v", err)
+			return
+		}
+
+		for i := 1; i <= 5; i++ {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			line := fmt.Sprintf("{\"seq\":%d,\"time\":%q}\n", i, time.Now().UTC().Format(time.RFC3339Nano))
+			if _, err := w.Write([]byte(line)); err != nil {
+				log.Printf("stream write error: %v", err)
+				return
+			}
+			if err := w.Flush(); err != nil {
+				log.Printf("stream flush error: %v", err)
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+
+	// 3. Stream directly from an io.Reader (files, large payloads, etc.)
+	case "/download":
+		payload := bytes.Repeat([]byte("chunk-data-0123456789abcdef\n"), 4096)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		if n, err := w.WriteStream(bytes.NewReader(payload), 16*1024); err != nil {
+			log.Printf("WriteStream failed after %d bytes: %v", n, err)
+		}
+
+	// 4. Error response
+	default:
+		w.WriteError(http.StatusNotFound, fmt.Sprintf("unknown route %s", req.Path))
+	}
+}
+
+func main() {
+	client, err := gara.New(gara.Config{
+		ServerWSURL: "ws://localhost:11806",
+		AppName:     "billing",
+		Handler:     handleRequest,
+	})
+	if err != nil {
+		log.Fatalf("failed to create gara client: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := client.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatalf("gara client stopped with error: %v", err)
+	}
+}
+```
+
+## Handling Requests and Writing Responses
+
+### `gara.Handler`
+
+```go
+type Handler func(ctx context.Context, req *gara.IncomingRequest, w *gara.ResponseWriter)
+```
+
+Each incoming tunneled request is dispatched in its own goroutine, so your handler should be safe for concurrent execution. When the handler returns, the library automatically flushes any remaining buffered bytes and sends the `http_response_end` frame.
+
+### `gara.IncomingRequest`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `ID` | `string` | Unique tunnel request ID assigned by the Gara server |
+| `AppName` | `string` | Registered application name that matched the request |
+| `Method` | `string` | HTTP method (`GET`, `POST`, etc.) |
+| `Path` | `string` | Request sub-path with `/<AppName>` stripped (e.g., `/ping` or `/`) |
+| `Query` | `string` | Raw URL query string (without leading `?`) |
+| `Headers` | `http.Header` | Forwarded HTTP request headers (hop-by-hop headers removed by Gara) |
+| `Body` | `[]byte` | Raw request body bytes (nil/empty if no body) |
+
+### `gara.ResponseWriter`
+
+`ResponseWriter` provides an `http.ResponseWriter`-style API with built-in streaming support:
+
+- **`Header() http.Header`** — Set response headers before calling `WriteHeader`, `Write`, or `Flush`.
+- **`WriteHeader(statusCode int)`** — Sets the HTTP status code (defaults to `200 OK` if omitted). Must be called before the first `Write` or `Flush`.
+- **`Write(p []byte) (int, error)`** — Writes response body bytes. Writes smaller than `32 KiB` are buffered until `Flush()` or handler completion; once `Flush()` is called or buffered data reaches `32 KiB`, chunks are sent immediately over the WebSocket.
+- **`Flush() error`** — Sends response headers (if not already sent), flushes buffered bytes immediately, and switches the writer into streaming mode.
+- **`WriteStream(r io.Reader, chunkSize int) (int64, error)`** — Streams data from an `io.Reader` in chunks of `chunkSize` bytes (defaults to `32 KiB` if `<= 0`).
+- **`WriteError(statusCode int, msg string)`** — Sends an error status/message and terminates the response stream.
+
+## Configuration Reference
+
+Pass a `gara.Config` struct to `gara.New(cfg)`:
+
+| Field | Required | Default | Description |
+| --- | --- | --- | --- |
+| `ServerWSURL` | Yes | — | Base WebSocket URL of the Gara internal server (e.g. `ws://localhost:11806` or `wss://gara.internal:9443`) |
+| `AppName` | Yes | — | Application route name registered at `/__register/<AppName>` |
+| `Handler` | Yes | — | Request handler function invoked for each tunneled HTTP request |
+| `Headers` | No | `nil` | Optional HTTP headers sent during the WebSocket registration handshake (e.g. auth tokens) |
+| `TLSClientConfig` | No | `MinVersion: TLS 1.2` | Custom TLS configuration when connecting via `wss://` |
+| `ReconnectBase` | No | `500ms` | Initial delay before reconnecting after a disconnect |
+| `ReconnectMax` | No | `15s` | Maximum exponential backoff delay between reconnect attempts |
+| `WriteTimeout` | No | `15s` | Write deadline applied to outgoing WebSocket frames |
+| `ReadDeadline` | No | `90s` | Read deadline for incoming WebSocket frames (refreshed on messages and pong frames) |
+
+## Scaling, Reconnection, and Shutdown
+
+- **Horizontal scaling:** Multiple processes (or multiple `gara.Client` instances) can register with the same `AppName`. The Gara server distributes requests across active WebSocket workers in round-robin order.
+- **Automatic reconnection:** `client.Run(ctx)` stays connected and automatically retries with exponential backoff (`ReconnectBase` up to `ReconnectMax`) if the Gara server restarts or the network drops.
+- **Graceful shutdown:** Cancel the `context.Context` passed to `client.Run(ctx)`. The client sends a WebSocket `CloseGoingAway` control frame, waits for in-flight request handlers to finish, and returns `ctx.Err()`.
+
+## Running the Integration Tests
+
+The `tests/` directory contains WebSocket integration tests that connect directly to a live Gara server. **The Gara server must be running**; if it is not reachable, the tests fail immediately.
+
+```powershell
+# Run against the default ws://localhost:11806 server
+go test -v -count=1 ./tests/...
+```
+
+Optional environment variables for overriding the test target:
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `GARA_WS_URL` | `ws://localhost:11806` | WebSocket base URL of the running Gara server (`ws://` or `wss://`) |
+| `GARA_REGISTER_PATH` | `/__register` | WebSocket registration path prefix |
+| `GARA_INSECURE_TLS` | `false` | Set to `true` or `1` to skip TLS verification for self-signed `wss://` certs |
+| `GARA_DIAL_TIMEOUT` | `3s` | Connection timeout for server reachability and handshake checks |
