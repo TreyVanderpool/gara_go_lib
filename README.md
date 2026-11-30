@@ -19,6 +19,8 @@ POST https://<gara-host>/billing/invoices?status=open
 is delivered to the `"billing"` client handler as:
 
 - `req.AppName` = `"billing"`
+- `req.AppID` = optional UUID from the incoming `app_id` header (empty if not provided)
+- `req.StartTS` = Unix nanosecond timestamp (`int64`) captured when the Gara server received the request (call `req.StartTime()` to convert to `time.Time`)
 - `req.Method` = `"POST"`
 - `req.Path` = `"/invoices"` (requests to `/billing` arrive as `"/"`)
 - `req.Query` = `"status=open"`
@@ -58,11 +60,14 @@ func handleRequest(ctx context.Context, req *gara.IncomingRequest, w *gara.Respo
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"app":     req.AppName,
-			"method":  req.Method,
-			"path":    req.Path,
-			"query":   req.Query,
-			"bodyLen": len(req.Body),
+			"app":       req.AppName,
+			"appID":     req.AppID,
+			"startTS":   req.StartTS,
+			"elapsedMs": time.Since(req.StartTime()).Milliseconds(),
+			"method":    req.Method,
+			"path":      req.Path,
+			"query":     req.Query,
+			"bodyLen":   len(req.Body),
 		})
 
 	// 2. Incremental streaming response (e.g., NDJSON / SSE)
@@ -111,6 +116,7 @@ func main() {
 	client, err := gara.New(gara.Config{
 		ServerWSURL: "ws://localhost:11806",
 		AppName:     "billing",
+		AppID:       "550e8400-e29b-41d4-a716-446655440000", // Optional UUID sent as the app_id header
 		Handler:     handleRequest,
 	})
 	if err != nil {
@@ -142,6 +148,8 @@ Each incoming tunneled request is dispatched in its own goroutine, so your handl
 | --- | --- | --- |
 | `ID` | `string` | Unique tunnel request ID assigned by the Gara server |
 | `AppName` | `string` | Registered application name that matched the request |
+| `AppID` | `string` | Optional UUID from the request's `app_id` header |
+| `StartTS` | `int64` | Original request start timestamp from the Gara server in Unix nanoseconds (`time.Now().UnixNano()`); use `req.StartTime()` to convert to `time.Time` |
 | `Method` | `string` | HTTP method (`GET`, `POST`, etc.) |
 | `Path` | `string` | Request sub-path with `/<AppName>` stripped (e.g., `/ping` or `/`) |
 | `Query` | `string` | Raw URL query string (without leading `?`) |
@@ -167,6 +175,7 @@ Pass a `gara.Config` struct to `gara.New(cfg)`:
 | --- | --- | --- | --- |
 | `ServerWSURL` | Yes | — | Base WebSocket URL of the Gara internal server (e.g. `ws://localhost:11806` or `wss://gara.internal:9443`) |
 | `AppName` | Yes | — | Application route name registered at `/__register/<AppName>` |
+| `AppID` | No | `""` | Optional UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) sent as the `app_id` header during WebSocket registration; validated by `gara.New` |
 | `Handler` | Yes | — | Request handler function invoked for each tunneled HTTP request |
 | `Headers` | No | `nil` | Optional HTTP headers sent during the WebSocket registration handshake (e.g. auth tokens) |
 | `TLSClientConfig` | No | `MinVersion: TLS 1.2` | Custom TLS configuration when connecting via `wss://` |
