@@ -22,6 +22,8 @@ import (
 type IncomingRequest struct {
 	ID      string
 	AppName string
+	AppID   string
+	StartTS int64 // Original request start time from the gara server in Unix nanoseconds.
 	Method  string
 	Path    string
 	Query   string
@@ -29,20 +31,30 @@ type IncomingRequest struct {
 	Body    []byte
 }
 
+// StartTime converts StartTS (Unix nanoseconds) into a time.Time.
+// Returns the zero time.Time if StartTS is not set (<= 0).
+func (r *IncomingRequest) StartTime() time.Time {
+	if r == nil || r.StartTS <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, r.StartTS)
+}
+
 // Handler processes a tunneled HTTP request using a streaming-capable ResponseWriter.
 type Handler func( ctx context.Context, req *IncomingRequest, w *ResponseWriter )
 
 // Config configures the internal WebSocket tunnel client.
 type Config struct {
-	ServerWSURL    string // e.g. "ws://localhost:9090" or "wss://localhost:9443"
-	AppName        string // e.g. "billing"
-	Handler        Handler
-	Headers        http.Header // Optional auth/registration headers sent during WS handshake
+	ServerWSURL     string // e.g. "ws://localhost:11806" or "wss://localhost:9443"
+	AppName         string // e.g. "billing"
+	AppID           string // Optional UUID sent as the "app_id" header during WS registration
+	Handler         Handler
+	Headers         http.Header // Optional auth/registration headers sent during WS handshake
 	TLSClientConfig *tls.Config
-	ReconnectBase  time.Duration
-	ReconnectMax   time.Duration
-	WriteTimeout   time.Duration
-	ReadDeadline   time.Duration
+	ReconnectBase   time.Duration
+	ReconnectMax    time.Duration
+	WriteTimeout    time.Duration
+	ReadDeadline    time.Duration
 }
 
 type tunnelRequestMeta struct {
@@ -54,6 +66,8 @@ type tunnelRequestMeta struct {
 	Query   string              `json:"query"`
 	Headers map[string][]string `json:"headers"`
 	HasBody bool                `json:"has_body"`
+	AppID   string              `json:"app_id,omitempty"`
+	StartTS int64               `json:"start_ts,omitempty"`
 }
 
 type tunnelStreamFrame struct {
@@ -313,6 +327,39 @@ type Client struct {
 	cfg Config
 }
 
+func isValidUUID(val string) bool {
+	if len(val) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := val[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func getHeaderAppID(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(h.Get("app_id")); v != "" {
+		return v
+	}
+	if vals, ok := h["app_id"]; ok && len(vals) > 0 {
+		return strings.TrimSpace(vals[0])
+	}
+	return ""
+}
+
 func New(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.ServerWSURL) == "" {
 		return nil, errors.New("ServerWSURL is required")
@@ -323,6 +370,19 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Handler == nil {
 		return nil, errors.New("Handler is required")
 	}
+
+	cfg.AppID = strings.TrimSpace(cfg.AppID)
+	if cfg.AppID == "" {
+		cfg.AppID = getHeaderAppID(cfg.Headers)
+	}
+	if cfg.AppID != "" && !isValidUUID(cfg.AppID) {
+		return nil, errors.New("AppID must be a valid UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)")
+	}
+
+	if cfg.Headers != nil {
+		cfg.Headers = cfg.Headers.Clone()
+	}
+
 	if cfg.ReconnectBase <= 0 {
 		cfg.ReconnectBase = 500 * time.Millisecond
 	}
@@ -339,6 +399,22 @@ func New(cfg Config) (*Client, error) {
 		cfg.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	return &Client{cfg: cfg}, nil
+}
+
+func (c *Client) handshakeHeaders() http.Header {
+	var headers http.Header
+	if c.cfg.Headers != nil {
+		headers = c.cfg.Headers.Clone()
+	}
+	if c.cfg.AppID != "" {
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Del("app_id")
+		delete(headers, "app_id")
+		headers["app_id"] = []string{c.cfg.AppID}
+	}
+	return headers
 }
 
 func (c *Client) registerURL() (string, error) {
@@ -392,13 +468,17 @@ func (c *Client) runOnce(ctx context.Context) error {
 		TLSClientConfig:  c.cfg.TLSClientConfig,
 	}
 
-	conn, _, err := dialer.DialContext(ctx, targetURL, c.cfg.Headers)
+	conn, _, err := dialer.DialContext(ctx, targetURL, c.handshakeHeaders())
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", targetURL, err)
 	}
 	defer conn.Close()
 
-	log.Printf("tunnelclient[%s]: registered at %s", c.cfg.AppName, targetURL)
+	if c.cfg.AppID != "" {
+		log.Printf("tunnelclient[%s]: registered at %s (app_id=%s)", c.cfg.AppName, targetURL, c.cfg.AppID)
+	} else {
+		log.Printf("tunnelclient[%s]: registered at %s", c.cfg.AppName, targetURL)
+	}
 
 	session := &wsSession{
 		conn:         conn,
@@ -490,6 +570,8 @@ func (c *Client) dispatchRequest(ctx context.Context, session *wsSession, meta t
 	req := &IncomingRequest{
 		ID:      meta.ID,
 		AppName: meta.AppName,
+		AppID:   meta.AppID,
+		StartTS: meta.StartTS,
 		Method:  meta.Method,
 		Path:    meta.Path,
 		Query:   meta.Query,

@@ -129,6 +129,47 @@ func TestGaraClientWithCustomHeaders(t *testing.T) {
 	}
 }
 
+func TestGaraClientWithAppID(t *testing.T) {
+	cfg := loadTestConfig(t)
+	requireServerRunning(t, cfg)
+
+	logs := captureStdLog(t)
+	appName := uniqueAppName("client-appid")
+	const appID = "550e8400-e29b-41d4-a716-446655440000"
+
+	client, err := gara.New(gara.Config{
+		ServerWSURL:     cfg.wsURL.String(),
+		AppName:         appName,
+		AppID:           appID,
+		Handler:         noopTestHandler,
+		TLSClientConfig: cfg.tlsConfig(),
+		ReconnectBase:   100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("gara.New with valid AppID failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.Run(ctx)
+	}()
+
+	waitForLogSubstring(t, logs, fmt.Sprintf("app_id=%s", appID), 5*time.Second)
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("unexpected error on shutdown: %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for gara.Client shutdown")
+	}
+}
+
 func TestGaraClientConcurrentInstances(t *testing.T) {
 	cfg := loadTestConfig(t)
 	requireServerRunning(t, cfg)

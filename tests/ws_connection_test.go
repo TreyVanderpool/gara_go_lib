@@ -32,6 +32,20 @@ func TestWebSocketRegisterHandshake(t *testing.T) {
 	}
 }
 
+func TestWebSocketRegisterWithValidAppID(t *testing.T) {
+	cfg := loadTestConfig(t)
+	requireServerRunning(t, cfg)
+
+	appName := uniqueAppName("ws-appid")
+	headers := http.Header{"app_id": {"550e8400-e29b-41d4-a716-446655440000"}}
+
+	conn, resp := dialRegisterWS(t, cfg, appName, headers)
+	if resp == nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected HTTP 101 Switching Protocols with valid app_id UUID")
+	}
+	verifyPingPong(t, conn, "gara-appid-ping", 3*time.Second)
+}
+
 func TestWebSocketPingPongKeepAlive(t *testing.T) {
 	cfg := loadTestConfig(t)
 	requireServerRunning(t, cfg)
@@ -246,6 +260,27 @@ func TestWebSocketEndpointValidation(t *testing.T) {
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("expected HTTP 404 Not Found for %s, got %d", target, resp.StatusCode)
+		}
+	})
+
+	t.Run("invalid_app_id_header_rejected", func(t *testing.T) {
+		appName := uniqueAppName("bad-appid")
+		target := cfg.registerURL(appName)
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.dialTimeout)
+		defer cancel()
+
+		headers := http.Header{"app_id": {"not-a-valid-uuid"}}
+		conn, resp, err := cfg.dialer().DialContext(ctx, target, headers)
+		if err == nil {
+			closeWSGracefully(conn)
+			t.Fatalf("expected WebSocket dial to %s with invalid app_id to be rejected, but upgrade succeeded", target)
+		}
+		if resp == nil {
+			t.Fatalf("expected HTTP 400 response from running gara server at %s, got connection error: %v", target, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400 Bad Request for invalid app_id header at %s, got %d", target, resp.StatusCode)
 		}
 	})
 }
