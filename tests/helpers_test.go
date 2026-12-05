@@ -22,7 +22,7 @@ import (
 
 const (
 	defaultWSURL        = "ws://localhost:11806"
-	defaultRegisterPath = "/__register"
+	defaultStartPath    = "/__start"
 	defaultDialTimeout  = 3 * time.Second
 )
 
@@ -31,12 +31,12 @@ var appSeq atomic.Uint64
 // testConfig holds connection settings for the live main gara WebSocket server.
 // Override via environment variables:
 //   - GARA_WS_URL: WebSocket base URL (default: ws://localhost:11806)
-//   - GARA_REGISTER_PATH: WebSocket registration path prefix (default: /__register)
+//   - GARA_START_PATH: WebSocket start path prefix (default: /__start)
 //   - GARA_INSECURE_TLS: set to "true" or "1" to skip TLS verification for wss://
 //   - GARA_DIAL_TIMEOUT: Go duration for connection checks (default: 3s)
 type testConfig struct {
 	wsURL        *url.URL
-	registerPath string
+	startPath string
 	insecureTLS  bool
 	dialTimeout  time.Duration
 }
@@ -60,11 +60,11 @@ func loadTestConfig(t *testing.T) testConfig {
 		t.Fatalf("GARA_WS_URL %q is missing host", rawURL)
 	}
 
-	regPath := strings.TrimSpace(os.Getenv("GARA_REGISTER_PATH"))
-	if regPath == "" {
-		regPath = defaultRegisterPath
+	startPath := strings.TrimSpace(os.Getenv("GARA_START_PATH"))
+	if startPath == "" {
+		startPath = defaultStartPath
 	}
-	regPath = "/" + strings.Trim(regPath, "/")
+	startPath = "/" + strings.Trim(startPath, "/")
 
 	insecureEnv := strings.ToLower(strings.TrimSpace(os.Getenv("GARA_INSECURE_TLS")))
 	insecureTLS := insecureEnv == "true" || insecureEnv == "1" || insecureEnv == "yes"
@@ -80,7 +80,7 @@ func loadTestConfig(t *testing.T) testConfig {
 
 	return testConfig{
 		wsURL:        parsed,
-		registerPath: regPath,
+		startPath:    startPath,
 		insecureTLS:  insecureTLS,
 		dialTimeout:  timeout,
 	}
@@ -97,13 +97,13 @@ func (c testConfig) tcpAddress() string {
 	return net.JoinHostPort(host, "80")
 }
 
-func (c testConfig) registerURL(appName string) string {
+func (c testConfig) startURL(appName string) string {
 	u := *c.wsURL
 	basePath := strings.TrimRight(u.Path, "/")
 	if appName == "" {
-		u.Path = basePath + c.registerPath + "/"
+		u.Path = basePath + c.startPath + "/"
 	} else {
-		u.Path = basePath + c.registerPath + "/" + url.PathEscape(appName)
+		u.Path = basePath + c.startPath + "/" + url.PathEscape(appName)
 	}
 	return u.String()
 }
@@ -164,12 +164,12 @@ func requireServerRunning(t *testing.T, cfg testConfig) {
 	_ = conn.Close()
 }
 
-// dialRegisterWS connects to /__register/{appName} and fails the test if the server
+// dialStartWS connects to /__start/{appName} and fails the test if the server
 // is unreachable or rejects the WebSocket upgrade.
-func dialRegisterWS(t *testing.T, cfg testConfig, appName string, headers http.Header) (*websocket.Conn, *http.Response) {
+func dialStartWS(t *testing.T, cfg testConfig, appName string, headers http.Header) (*websocket.Conn, *http.Response) {
 	t.Helper()
 
-	target := cfg.registerURL(appName)
+	target := cfg.startURL(appName)
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.dialTimeout)
 	defer cancel()
 

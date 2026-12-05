@@ -130,7 +130,7 @@ func TestClientSendsAppIDHeaderAndReceivesStartTS(t *testing.T) {
 
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /__register/{application_name}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /__start/{application_name}", func(w http.ResponseWriter, r *http.Request) {
 		gotAppID := r.Header.Get("app_id")
 		if gotAppID == "" {
 			if vals, ok := r.Header["app_id"]; ok && len(vals) > 0 {

@@ -17,12 +17,12 @@ func TestServerUpAndRunning(t *testing.T) {
 	requireServerRunning(t, cfg)
 }
 
-func TestWebSocketRegisterHandshake(t *testing.T) {
+func TestWebSocketStartHandshake(t *testing.T) {
 	cfg := loadTestConfig(t)
 	requireServerRunning(t, cfg)
 
 	appName := uniqueAppName("ws-handshake")
-	_, resp := dialRegisterWS(t, cfg, appName, nil)
+	_, resp := dialStartWS(t, cfg, appName, nil)
 
 	if resp == nil {
 		t.Fatalf("expected non-nil HTTP upgrade response")
@@ -32,14 +32,14 @@ func TestWebSocketRegisterHandshake(t *testing.T) {
 	}
 }
 
-func TestWebSocketRegisterWithValidAppID(t *testing.T) {
+func TestWebSocketStartWithValidAppID(t *testing.T) {
 	cfg := loadTestConfig(t)
 	requireServerRunning(t, cfg)
 
 	appName := uniqueAppName("ws-appid")
 	headers := http.Header{"app_id": {"550e8400-e29b-41d4-a716-446655440000"}}
 
-	conn, resp := dialRegisterWS(t, cfg, appName, headers)
+	conn, resp := dialStartWS(t, cfg, appName, headers)
 	if resp == nil || resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("expected HTTP 101 Switching Protocols with valid app_id UUID")
 	}
@@ -51,7 +51,7 @@ func TestWebSocketPingPongKeepAlive(t *testing.T) {
 	requireServerRunning(t, cfg)
 
 	appName := uniqueAppName("ws-ping")
-	conn, _ := dialRegisterWS(t, cfg, appName, nil)
+	conn, _ := dialStartWS(t, cfg, appName, nil)
 
 	verifyPingPong(t, conn, "gara-keepalive-ping", 3*time.Second)
 }
@@ -61,7 +61,7 @@ func TestWebSocketProtocolFramesAccepted(t *testing.T) {
 	requireServerRunning(t, cfg)
 
 	appName := uniqueAppName("ws-frames")
-	conn, _ := dialRegisterWS(t, cfg, appName, nil)
+	conn, _ := dialStartWS(t, cfg, appName, nil)
 
 	const syntheticReqID = "synthetic-test-req-001"
 
@@ -111,14 +111,14 @@ func TestWebSocketMultipleWorkersSameApp(t *testing.T) {
 
 	conns := make([]*websocket.Conn, workerCount)
 	for i := range workerCount {
-		conn, resp := dialRegisterWS(t, cfg, appName, nil)
+		conn, resp := dialStartWS(t, cfg, appName, nil)
 		if resp.StatusCode != http.StatusSwitchingProtocols {
 			t.Fatalf("worker %d: expected HTTP 101, got %d", i, resp.StatusCode)
 		}
 		conns[i] = conn
 	}
 
-	// Verify all registered workers for the same app are concurrently alive.
+	// Verify all started workers for the same app are concurrently alive.
 	errCh := make(chan error, workerCount)
 	var wg sync.WaitGroup
 	for i, conn := range conns {
@@ -150,7 +150,7 @@ func TestWebSocketMultipleDistinctApps(t *testing.T) {
 
 	conns := make([]*websocket.Conn, len(appNames))
 	for i, name := range appNames {
-		conn, resp := dialRegisterWS(t, cfg, name, nil)
+		conn, resp := dialStartWS(t, cfg, name, nil)
 		if resp.StatusCode != http.StatusSwitchingProtocols {
 			t.Fatalf("app %q: expected HTTP 101, got %d", name, resp.StatusCode)
 		}
@@ -169,7 +169,7 @@ func TestWebSocketReconnectSameApp(t *testing.T) {
 	appName := uniqueAppName("ws-reconnect")
 
 	// First connection.
-	conn1, resp1 := dialRegisterWS(t, cfg, appName, nil)
+	conn1, resp1 := dialStartWS(t, cfg, appName, nil)
 	if resp1.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("initial connect: expected HTTP 101, got %d", resp1.StatusCode)
 	}
@@ -180,7 +180,7 @@ func TestWebSocketReconnectSameApp(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	// Second connection using the exact same application name.
-	conn2, resp2 := dialRegisterWS(t, cfg, appName, nil)
+	conn2, resp2 := dialStartWS(t, cfg, appName, nil)
 	if resp2.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("reconnect: expected HTTP 101, got %d", resp2.StatusCode)
 	}
@@ -195,7 +195,7 @@ func TestWebSocketEndpointValidation(t *testing.T) {
 
 	t.Run("non_websocket_http_get_rejected", func(t *testing.T) {
 		appName := uniqueAppName("http-only")
-		endpoint := cfg.httpURL(cfg.registerPath + "/" + appName)
+		endpoint := cfg.httpURL(cfg.startPath + "/" + appName)
 
 		resp, err := httpClient.Get(endpoint)
 		if err != nil {
@@ -211,7 +211,7 @@ func TestWebSocketEndpointValidation(t *testing.T) {
 
 	t.Run("disallowed_http_method_post_rejected", func(t *testing.T) {
 		appName := uniqueAppName("post-only")
-		endpoint := cfg.httpURL(cfg.registerPath + "/" + appName)
+		endpoint := cfg.httpURL(cfg.startPath + "/" + appName)
 
 		resp, err := httpClient.Post(endpoint, "application/json", strings.NewReader(`{}`))
 		if err != nil {
@@ -226,7 +226,7 @@ func TestWebSocketEndpointValidation(t *testing.T) {
 	})
 
 	t.Run("missing_application_name_rejected", func(t *testing.T) {
-		target := cfg.registerURL("")
+		target := cfg.startURL("")
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.dialTimeout)
 		defer cancel()
 
@@ -265,7 +265,7 @@ func TestWebSocketEndpointValidation(t *testing.T) {
 
 	t.Run("invalid_app_id_header_rejected", func(t *testing.T) {
 		appName := uniqueAppName("bad-appid")
-		target := cfg.registerURL(appName)
+		target := cfg.startURL(appName)
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.dialTimeout)
 		defer cancel()
 
