@@ -47,9 +47,9 @@ type Handler func( ctx context.Context, req *IncomingRequest, w *ResponseWriter 
 type Config struct {
 	ServerWSURL     string // e.g. "ws://localhost:11806" or "wss://localhost:9443"
 	AppName         string // e.g. "billing"
-	AppID           string // Optional UUID sent as the "app_id" header during WS registration
+	AppID           string // Optional UUID sent as the "app_id" header during WS start
 	Handler         Handler
-	Headers         http.Header // Optional auth/registration headers sent during WS handshake
+	Headers         http.Header // Optional auth/start headers sent during WS handshake
 	TLSClientConfig *tls.Config
 	ReconnectBase   time.Duration
 	ReconnectMax    time.Duration
@@ -322,7 +322,7 @@ func (rw *ResponseWriter) finish() {
 	}, nil)
 }
 
-// Client registers an application with the tunnel server and dispatches incoming requests.
+// Client starts an application with the tunnel server and dispatches incoming requests.
 type Client struct {
 	cfg Config
 }
@@ -417,17 +417,17 @@ func (c *Client) handshakeHeaders() http.Header {
 	return headers
 }
 
-func (c *Client) registerURL() (string, error) {
+func (c *Client) startURL() (string, error) {
 	base := strings.TrimRight(c.cfg.ServerWSURL, "/")
 	u, err := url.Parse(base)
 	if err != nil {
 		return "", err
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/__register/" + url.PathEscape(c.cfg.AppName)
+	u.Path = strings.TrimRight(u.Path, "/") + "/__start/" + url.PathEscape(c.cfg.AppName)
 	return u.String(), nil
 }
 
-// Run connects and stays registered until ctx is canceled.
+// Run connects and stays started until ctx is canceled.
 func (c *Client) Run(ctx context.Context) error {
 	backoff := c.cfg.ReconnectBase
 
@@ -458,7 +458,7 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 func (c *Client) runOnce(ctx context.Context) error {
-	targetURL, err := c.registerURL()
+	targetURL, err := c.startURL()
 	if err != nil {
 		return err
 	}
@@ -468,16 +468,24 @@ func (c *Client) runOnce(ctx context.Context) error {
 		TLSClientConfig:  c.cfg.TLSClientConfig,
 	}
 
-	conn, _, err := dialer.DialContext(ctx, targetURL, c.handshakeHeaders())
+	conn, resp, err := dialer.DialContext(ctx, targetURL, c.handshakeHeaders())
 	if err != nil {
+		if resp != nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			if msg := strings.TrimSpace(string(body)); msg != "" {
+				return fmt.Errorf("dial %s (HTTP %d: %s): %w", targetURL, resp.StatusCode, msg, err)
+			}
+			return fmt.Errorf("dial %s (HTTP %d): %w", targetURL, resp.StatusCode, err)
+		}
 		return fmt.Errorf("dial %s: %w", targetURL, err)
 	}
 	defer conn.Close()
 
 	if c.cfg.AppID != "" {
-		log.Printf("tunnelclient[%s]: registered at %s (app_id=%s)", c.cfg.AppName, targetURL, c.cfg.AppID)
+		log.Printf("tunnelclient[%s]: started at %s (app_id=%s)", c.cfg.AppName, targetURL, c.cfg.AppID)
 	} else {
-		log.Printf("tunnelclient[%s]: registered at %s", c.cfg.AppName, targetURL)
+		log.Printf("tunnelclient[%s]: started at %s", c.cfg.AppName, targetURL)
 	}
 
 	session := &wsSession{

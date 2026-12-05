@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"gara"
+	"github.com/TreyVanderpool/gara_go_lib"
 )
 
 func noopTestHandler(_ context.Context, req *gara.IncomingRequest, w *gara.ResponseWriter) {
@@ -63,8 +63,8 @@ func TestGaraClientConnectsAndShutsDown(t *testing.T) {
 		errCh <- client.Run(ctx)
 	}()
 
-	expectedRegistered := fmt.Sprintf("tunnelclient[%s]: registered at ", appName)
-	waitForLogSubstring(t, logs, expectedRegistered, 5*time.Second)
+	expectedStarted := fmt.Sprintf("tunnelclient[%s]: started at ", appName)
+	waitForLogSubstring(t, logs, expectedStarted, 5*time.Second)
 
 	// Ensure the connection remains stable and does not immediately drop.
 	time.Sleep(250 * time.Millisecond)
@@ -116,7 +116,7 @@ func TestGaraClientWithCustomHeaders(t *testing.T) {
 		errCh <- client.Run(ctx)
 	}()
 
-	waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: registered at ", appName), 5*time.Second)
+	waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: started at ", appName), 5*time.Second)
 
 	cancel()
 	select {
@@ -157,6 +157,7 @@ func TestGaraClientWithAppID(t *testing.T) {
 		errCh <- client.Run(ctx)
 	}()
 
+	waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: started at ", appName), 5*time.Second)
 	waitForLogSubstring(t, logs, fmt.Sprintf("app_id=%s", appID), 5*time.Second)
 
 	cancel()
@@ -204,7 +205,7 @@ func TestGaraClientConcurrentInstances(t *testing.T) {
 	}
 
 	for _, name := range appNames {
-		waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: registered at ", name), 5*time.Second)
+		waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: started at ", name), 5*time.Second)
 	}
 
 	cancel()
@@ -224,7 +225,7 @@ func TestGaraClientReconnectLifecycle(t *testing.T) {
 	cfg := loadTestConfig(t)
 	requireServerRunning(t, cfg)
 
-	appName := uniqueAppName("client-reregister")
+	appName := uniqueAppName("client-restart")
 
 	runSession := func(attempt int) {
 		logs := captureStdLog(t)
@@ -248,7 +249,7 @@ func TestGaraClientReconnectLifecycle(t *testing.T) {
 			errCh <- client.Run(ctx)
 		}()
 
-		waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: registered at ", appName), 5*time.Second)
+		waitForLogSubstring(t, logs, fmt.Sprintf("tunnelclient[%s]: started at ", appName), 5*time.Second)
 
 		cancel()
 		select {

@@ -1,13 +1,13 @@
 # gara_go_lib
 
-Go client library (`package gara`) for connecting backend applications to a **Gara** server over its internal WebSocket tunnel (`/__register/{application_name}`) and handling tunneled HTTP/HTTPS requests.
+Go client library (`package gara`) for connecting backend applications to a **Gara** server over its internal WebSocket tunnel (`/__start/{application_name}`) and handling tunneled HTTP/HTTPS requests.
 
 ## How It Works
 
-1. The **Gara** server listens for public HTTP/HTTPS traffic and runs an internal WebSocket registration server (default port `11806`).
+1. The **Gara** server listens for public HTTP/HTTPS traffic and runs an internal WebSocket start server (default port `11806`).
 2. Your Go application creates a `gara.Client` with an `AppName` (for example, `"billing"`) and calls `client.Run(ctx)`.
-3. The client opens a persistent WebSocket connection to `<ServerWSURL>/__register/<AppName>` and automatically reconnects with exponential backoff if the connection drops.
-4. When the Gara server receives an HTTP/HTTPS request at `/<AppName>/<path>`, it strips the `/<AppName>` prefix and forwards the request metadata and body over the WebSocket tunnel to a registered client worker.
+3. The client opens a persistent WebSocket connection to `<ServerWSURL>/__start/<AppName>` and automatically reconnects with exponential backoff if the connection drops.
+4. When the Gara server receives an HTTP/HTTPS request at `/<AppName>/<path>`, it strips the `/<AppName>` prefix and forwards the request metadata and body over the WebSocket tunnel to a start client worker.
 5. Your `gara.Handler` processes the `*gara.IncomingRequest` and writes a buffered or streaming response via `*gara.ResponseWriter`, which Gara streams back to the original HTTP caller.
 
 For example, an external request to:
@@ -30,7 +30,7 @@ is delivered to the `"billing"` client handler as:
 ## Requirements
 
 - Go 1.23+
-- A running **Gara** server with its internal WebSocket registration port reachable from your application
+- A running **Gara** server with its internal WebSocket start port reachable from your application
 
 ## Quick Start
 
@@ -50,7 +50,7 @@ import (
 	"syscall"
 	"time"
 
-	"gara"
+	gara "github.com/TreyVanderpool/gara_go_lib"
 )
 
 func handleRequest(ctx context.Context, req *gara.IncomingRequest, w *gara.ResponseWriter) {
@@ -147,7 +147,7 @@ Each incoming tunneled request is dispatched in its own goroutine, so your handl
 | Field | Type | Description |
 | --- | --- | --- |
 | `ID` | `string` | Unique tunnel request ID assigned by the Gara server |
-| `AppName` | `string` | Registered application name that matched the request |
+| `AppName` | `string` | Start application name that matched the request |
 | `AppID` | `string` | Optional UUID from the request's `app_id` header |
 | `StartTS` | `int64` | Original request start timestamp from the Gara server in Unix nanoseconds (`time.Now().UnixNano()`); use `req.StartTime()` to convert to `time.Time` |
 | `Method` | `string` | HTTP method (`GET`, `POST`, etc.) |
@@ -174,10 +174,10 @@ Pass a `gara.Config` struct to `gara.New(cfg)`:
 | Field | Required | Default | Description |
 | --- | --- | --- | --- |
 | `ServerWSURL` | Yes | — | Base WebSocket URL of the Gara internal server (e.g. `ws://localhost:11806` or `wss://gara.internal:9443`) |
-| `AppName` | Yes | — | Application route name registered at `/__register/<AppName>` |
-| `AppID` | No | `""` | Optional UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) sent as the `app_id` header during WebSocket registration; validated by `gara.New` |
+| `AppName` | Yes | — | Application route name started at `/__start/<AppName>` |
+| `AppID` | No | `""` | Optional UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) sent as the `app_id` header during WebSocket start; validated by `gara.New` |
 | `Handler` | Yes | — | Request handler function invoked for each tunneled HTTP request |
-| `Headers` | No | `nil` | Optional HTTP headers sent during the WebSocket registration handshake (e.g. auth tokens) |
+| `Headers` | No | `nil` | Optional HTTP headers sent during the WebSocket start handshake (e.g. auth tokens) |
 | `TLSClientConfig` | No | `MinVersion: TLS 1.2` | Custom TLS configuration when connecting via `wss://` |
 | `ReconnectBase` | No | `500ms` | Initial delay before reconnecting after a disconnect |
 | `ReconnectMax` | No | `15s` | Maximum exponential backoff delay between reconnect attempts |
@@ -186,7 +186,7 @@ Pass a `gara.Config` struct to `gara.New(cfg)`:
 
 ## Scaling, Reconnection, and Shutdown
 
-- **Horizontal scaling:** Multiple processes (or multiple `gara.Client` instances) can register with the same `AppName`. The Gara server distributes requests across active WebSocket workers in round-robin order.
+- **Horizontal scaling:** Multiple processes (or multiple `gara.Client` instances) can start with the same `AppName`. The Gara server distributes requests across active WebSocket workers in round-robin order.
 - **Automatic reconnection:** `client.Run(ctx)` stays connected and automatically retries with exponential backoff (`ReconnectBase` up to `ReconnectMax`) if the Gara server restarts or the network drops.
 - **Graceful shutdown:** Cancel the `context.Context` passed to `client.Run(ctx)`. The client sends a WebSocket `CloseGoingAway` control frame, waits for in-flight request handlers to finish, and returns `ctx.Err()`.
 
@@ -204,6 +204,6 @@ Optional environment variables for overriding the test target:
 | Environment Variable | Default | Description |
 | --- | --- | --- |
 | `GARA_WS_URL` | `ws://localhost:11806` | WebSocket base URL of the running Gara server (`ws://` or `wss://`) |
-| `GARA_REGISTER_PATH` | `/__register` | WebSocket registration path prefix |
+| `GARA_START_PATH` | `/__start` | WebSocket start path prefix |
 | `GARA_INSECURE_TLS` | `false` | Set to `true` or `1` to skip TLS verification for self-signed `wss://` certs |
 | `GARA_DIAL_TIMEOUT` | `3s` | Connection timeout for server reachability and handshake checks |

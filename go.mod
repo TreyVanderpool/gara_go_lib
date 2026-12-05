@@ -1,4 +1,4 @@
-module gara
+module github.com/TreyVanderpool/gara_go_lib
 
 go 1.23.4
 
