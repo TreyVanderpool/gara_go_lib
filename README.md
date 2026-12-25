@@ -182,12 +182,14 @@ Pass a `gara.Config` struct to `gara.New(cfg)`:
 | `ReconnectBase` | No | `500ms` | Initial delay before reconnecting after a disconnect |
 | `ReconnectMax` | No | `15s` | Maximum exponential backoff delay between reconnect attempts |
 | `WriteTimeout` | No | `15s` | Write deadline applied to outgoing WebSocket frames |
-| `ReadDeadline` | No | `90s` | Read deadline for incoming WebSocket frames (refreshed on messages and pong frames) |
+| `ReadDeadline` | No | `90s` | Read deadline for incoming WebSocket frames (refreshed on messages, ping frames, and pong frames) |
+| `PingInterval` | No | `30s` (or `ReadDeadline / 3` if smaller) | Interval between client-initiated WebSocket keep-alive ping frames (must be less than `ReadDeadline` when set) |
 
 ## Scaling, Reconnection, and Shutdown
 
 - **Horizontal scaling:** Multiple processes (or multiple `gara.Client` instances) can start with the same `AppName`. The Gara server distributes requests across active WebSocket workers in round-robin order.
-- **Automatic reconnection:** `client.Run(ctx)` stays connected and automatically retries with exponential backoff (`ReconnectBase` up to `ReconnectMax`) if the Gara server restarts or the network drops.
+- **Persistent keep-alive:** The client sends periodic WebSocket `Ping` frames (every `PingInterval`, defaulting to `30s` or `ReadDeadline / 3` if smaller) and refreshes `ReadDeadline` on incoming messages, `Ping`, and `Pong` frames so idle web applications stay connected indefinitely without timing out.
+- **Automatic reconnection:** `client.Run(ctx)` stays connected and automatically retries with exponential backoff (`ReconnectBase` up to `ReconnectMax`, resetting to `ReconnectBase` after a healthy session) if the Gara server restarts or the network drops.
 - **Graceful shutdown:** Cancel the `context.Context` passed to `client.Run(ctx)`. The client sends a WebSocket `CloseGoingAway` control frame, waits for in-flight request handlers to finish, and returns `ctx.Err()`.
 
 ## Running the Integration Tests
