@@ -266,3 +266,57 @@ func TestGaraClientReconnectLifecycle(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	runSession(2)
 }
+
+func TestGaraClientStaysConnectedPastReadDeadline(t *testing.T) {
+	cfg := loadTestConfig(t)
+	requireServerRunning(t, cfg)
+
+	logs := captureStdLog(t)
+	appName := uniqueAppName("client-keepalive")
+
+	const (
+		readDeadline = 600 * time.Millisecond
+		idleWait     = 1500 * time.Millisecond // 2.5x ReadDeadline
+	)
+
+	client, err := gara.New(gara.Config{
+		ServerWSURL:     cfg.wsURL.String(),
+		AppName:         appName,
+		Handler:         noopTestHandler,
+		TLSClientConfig: cfg.tlsConfig(),
+		ReadDeadline:    readDeadline, // PingInterval auto-defaults to 200ms
+		ReconnectBase:   100 * time.Millisecond,
+		ReconnectMax:    500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("gara.New failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.Run(ctx)
+	}()
+
+	expectedStarted := fmt.Sprintf("tunnelclient[%s]: started at ", appName)
+	waitForLogSubstring(t, logs, expectedStarted, 5*time.Second)
+
+	time.Sleep(idleWait)
+
+	disconnectMarker := fmt.Sprintf("tunnelclient[%s]: disconnected", appName)
+	if logs.Contains(disconnectMarker) {
+		t.Fatalf("gara.Client disconnected during %s idle period (ReadDeadline=%s); logs:\n%s", idleWait, readDeadline, logs.String())
+	}
+
+	cancel()
+	select {
+	case runErr := <-errCh:
+		if runErr != nil && !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on shutdown, got: %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for gara.Client.Run to exit after context cancellation")
+	}
+}

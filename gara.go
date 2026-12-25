@@ -41,7 +41,7 @@ func (r *IncomingRequest) StartTime() time.Time {
 }
 
 // Handler processes a tunneled HTTP request using a streaming-capable ResponseWriter.
-type Handler func( ctx context.Context, req *IncomingRequest, w *ResponseWriter )
+type Handler func(ctx context.Context, req *IncomingRequest, w *ResponseWriter)
 
 // Config configures the internal WebSocket tunnel client.
 type Config struct {
@@ -55,6 +55,9 @@ type Config struct {
 	ReconnectMax    time.Duration
 	WriteTimeout    time.Duration
 	ReadDeadline    time.Duration
+	// PingInterval is the interval between client-initiated WebSocket keep-alive ping frames.
+	// If <= 0, it defaults to 30s (capped below ReadDeadline). Must be less than ReadDeadline when set.
+	PingInterval time.Duration
 }
 
 type tunnelRequestMeta struct {
@@ -395,6 +398,19 @@ func New(cfg Config) (*Client, error) {
 	if cfg.ReadDeadline <= 0 {
 		cfg.ReadDeadline = 90 * time.Second
 	}
+	if cfg.PingInterval > 0 && cfg.PingInterval >= cfg.ReadDeadline {
+		return nil, errors.New("PingInterval must be less than ReadDeadline")
+	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = 30 * time.Second
+		if maxPing := cfg.ReadDeadline / 3; maxPing < cfg.PingInterval {
+			if maxPing > 0 {
+				cfg.PingInterval = maxPing
+			} else {
+				cfg.PingInterval = max(cfg.ReadDeadline/2, time.Nanosecond)
+			}
+		}
+	}
 	if cfg.TLSClientConfig == nil {
 		cfg.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
@@ -436,9 +452,13 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		err := c.runOnce(ctx)
+		connectedAt, err := c.runOnce(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+
+		if !connectedAt.IsZero() && time.Since(connectedAt) >= c.cfg.ReconnectBase {
+			backoff = c.cfg.ReconnectBase
 		}
 
 		log.Printf("tunnelclient[%s]: disconnected (%v), reconnecting in %s", c.cfg.AppName, err, backoff)
@@ -457,10 +477,10 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-func (c *Client) runOnce(ctx context.Context) error {
+func (c *Client) runOnce(ctx context.Context) (time.Time, error) {
 	targetURL, err := c.startURL()
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 
 	dialer := websocket.Dialer{
@@ -474,12 +494,13 @@ func (c *Client) runOnce(ctx context.Context) error {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			if msg := strings.TrimSpace(string(body)); msg != "" {
-				return fmt.Errorf("dial %s (HTTP %d: %s): %w", targetURL, resp.StatusCode, msg, err)
+				return time.Time{}, fmt.Errorf("dial %s (HTTP %d: %s): %w", targetURL, resp.StatusCode, msg, err)
 			}
-			return fmt.Errorf("dial %s (HTTP %d): %w", targetURL, resp.StatusCode, err)
+			return time.Time{}, fmt.Errorf("dial %s (HTTP %d): %w", targetURL, resp.StatusCode, err)
 		}
-		return fmt.Errorf("dial %s: %w", targetURL, err)
+		return time.Time{}, fmt.Errorf("dial %s: %w", targetURL, err)
 	}
+	connectedAt := time.Now()
 	defer conn.Close()
 
 	if c.cfg.AppID != "" {
@@ -513,16 +534,60 @@ func (c *Client) runOnce(ctx context.Context) error {
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(c.cfg.ReadDeadline))
 	})
+	conn.SetPingHandler(func(appData string) error {
+		if err := conn.SetReadDeadline(time.Now().Add(c.cfg.ReadDeadline)); err != nil {
+			return err
+		}
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(c.cfg.WriteTimeout))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
+	})
 
 	var reqWG sync.WaitGroup
 	defer reqWG.Wait()
+
+	pingDone := make(chan struct{})
+	defer close(pingDone)
+	go func() {
+		ticker := time.NewTicker(c.cfg.PingInterval)
+		defer ticker.Stop()
+
+		pingWriteTimeout := c.cfg.WriteTimeout
+		if c.cfg.PingInterval < pingWriteTimeout {
+			pingWriteTimeout = c.cfg.PingInterval
+		}
+
+		for {
+			select {
+			case <-pingDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(pingWriteTimeout)); err != nil {
+					select {
+					case <-pingDone:
+						return
+					case <-ctx.Done():
+						return
+					default:
+					}
+					log.Printf("tunnelclient[%s]: keepalive ping failed: %v", c.cfg.AppName, err)
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 
 	var currentMeta *tunnelRequestMeta
 
 	for {
 		msgType, payload, err := conn.ReadMessage()
 		if err != nil {
-			return err
+			return connectedAt, err
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(c.cfg.ReadDeadline))
 
