@@ -58,6 +58,13 @@ type Config struct {
 	// PingInterval is the interval between client-initiated WebSocket keep-alive ping frames.
 	// If <= 0, it defaults to 30s (capped below ReadDeadline). Must be less than ReadDeadline when set.
 	PingInterval time.Duration
+	// AuthID is the optional auth identifier paired with SecretText to validate
+	// incoming request JWT Authorization tokens via ValidateJWT with in-memory caching.
+	AuthID string
+	// SecretText is the optional secret text paired with AuthID to validate
+	// incoming request JWT Authorization tokens via ValidateJWT with in-memory caching.
+	// Automatic request JWT validation is enabled only when both AuthID and SecretText are non-empty.
+	SecretText string
 }
 
 type tunnelRequestMeta struct {
@@ -327,7 +334,9 @@ func (rw *ResponseWriter) finish() {
 
 // Client starts an application with the tunnel server and dispatches incoming requests.
 type Client struct {
-	cfg Config
+	cfg        Config
+	tokenCache *jwtTokenCache
+	nowFunc    func() time.Time
 }
 
 func isValidUUID(val string) bool {
@@ -381,6 +390,7 @@ func New(cfg Config) (*Client, error) {
 	if cfg.AppID != "" && !isValidUUID(cfg.AppID) {
 		return nil, errors.New("AppID must be a valid UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)")
 	}
+	cfg.AuthID = strings.TrimSpace(cfg.AuthID)
 
 	if cfg.Headers != nil {
 		cfg.Headers = cfg.Headers.Clone()
@@ -414,7 +424,50 @@ func New(cfg Config) (*Client, error) {
 	if cfg.TLSClientConfig == nil {
 		cfg.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
-	return &Client{cfg: cfg}, nil
+	return &Client{
+		cfg:        cfg,
+		tokenCache: newJWTTokenCache(defaultJWTCacheSweepInterval),
+		nowFunc:    time.Now,
+	}, nil
+}
+
+func (c *Client) now() time.Time {
+	if c == nil || c.nowFunc == nil {
+		return time.Now()
+	}
+	return c.nowFunc()
+}
+
+// ValidateToken validates a compact JWT signed with id + strconv.FormatInt(timestamp, 10) + secret,
+// caching valid tokens in memory until expiration or explicit invalidation.
+func (c *Client) ValidateToken(id string, timestamp int64, secret, token string) (bool, error) {
+	now := c.now()
+	if token != "" && c != nil && c.tokenCache != nil {
+		switch c.tokenCache.check(token, now) {
+		case tokenCacheValid:
+			return true, nil
+		case tokenCacheExpired:
+			return false, ErrJWTExpired
+		}
+	}
+
+	exp, ok, err := validateJWTWithExpAt(id, timestamp, secret, token, now)
+	if !ok || err != nil {
+		return false, err
+	}
+
+	if c != nil && c.tokenCache != nil {
+		c.tokenCache.set(token, exp, now)
+	}
+	return true, nil
+}
+
+// InvalidateToken evicts a previously cached JWT from the client's in-memory token cache.
+func (c *Client) InvalidateToken(token string) {
+	if c == nil || c.tokenCache == nil || token == "" {
+		return
+	}
+	c.tokenCache.delete(token)
 }
 
 func (c *Client) handshakeHeaders() http.Header {
@@ -654,6 +707,23 @@ func (c *Client) dispatchRequest(ctx context.Context, session *wsSession, meta t
 
 	rw := newResponseWriter(session, meta.ID)
 	defer rw.finish()
+
+	if req.Path == "/__logout" {
+		if token, ok := extractAuthToken(req.Headers); ok && token != "" {
+			c.InvalidateToken(token)
+		}
+		rw.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if c.cfg.AuthID != "" && c.cfg.SecretText != "" {
+		if token, hasToken := extractAuthToken(req.Headers); hasToken {
+			if valid, err := c.ValidateToken(c.cfg.AuthID, req.StartTS, c.cfg.SecretText, token); !valid {
+				rw.WriteError(http.StatusUnauthorized, err.Error())
+				return
+			}
+		}
+	}
 
 	c.cfg.Handler(ctx, req, rw)
 }

@@ -167,6 +167,44 @@ Each incoming tunneled request is dispatched in its own goroutine, so your handl
 - **`WriteStream(r io.Reader, chunkSize int) (int64, error)`** — Streams data from an `io.Reader` in chunks of `chunkSize` bytes (defaults to `32 KiB` if `<= 0`).
 - **`WriteError(statusCode int, msg string)`** — Sends an error status/message and terminates the response stream.
 
+## JWT Validation & In-Memory Token Caching
+
+### Automatic Request Validation & `/__logout`
+
+Set both `Config.AuthID` and `Config.SecretText` to enable built-in JWT validation and in-memory token caching on incoming tunneled requests:
+
+- When a request includes an `Authorization` header (either `Bearer <token>` or raw `<token>`), the client first checks its thread-safe in-memory token cache (verifying the cached token's `exp` timestamp against the current time).
+- On a cache hit that has not expired, the request proceeds directly to your `Handler` without recomputing the HMAC signature.
+- If a cached token has expired, it is evicted immediately and the client rejects the request with `401 Unauthorized`.
+- On a cache miss, the client validates the token via `ValidateJWT` (using `Config.AuthID`, `req.StartTS`, and `Config.SecretText`). Valid tokens are cached along with their expiration time; invalid or expired tokens are rejected with `401 Unauthorized`.
+- When a special `/__logout` request arrives, the client extracts the token from the `Authorization` header, removes it from the in-memory cache, and responds `200 OK` without invoking your `Handler`.
+
+You can also invoke the client's shared cache directly with `client.ValidateToken(id, timestamp, secret, token)` and `client.InvalidateToken(token)`.
+
+### Direct `ValidateJWT` Usage
+
+Use `gara.ValidateJWT` directly to validate compact HMAC-signed JWTs (`HS256`, `HS384`, or `HS512`) whose signing key is constructed by concatenating `id + strconv.FormatInt(timestamp, 10) + secret`:
+
+```go
+valid, err := gara.ValidateJWT(req.AppID, req.StartTS, "my-secret-text", token)
+if !valid {
+	if errors.Is(err, gara.ErrJWTExpired) {
+		w.WriteError(http.StatusUnauthorized, "token expired")
+		return
+	}
+	w.WriteError(http.StatusUnauthorized, "invalid token")
+	return
+}
+```
+
+`ValidateJWT` verifies:
+- Required inputs (`id`, `secret`, `token`) and 3-part compact JWS structure.
+- Header `alg` against the explicit HMAC whitelist (`HS256`, `HS384`, `HS512`).
+- Constant-time HMAC signature match using `id + strconv.FormatInt(timestamp, 10) + secret` before parsing claims.
+- Required `exp` claim (Unix seconds; must be strictly in the future relative to `time.Now()`) and optional `nbf` claim (must be at or before `time.Now()`).
+
+Exported sentinel errors for `errors.Is`: `gara.ErrJWTInvalid`, `gara.ErrJWTInvalidSignature`, `gara.ErrJWTExpired`, and `gara.ErrJWTNotValidYet`.
+
 ## Configuration Reference
 
 Pass a `gara.Config` struct to `gara.New(cfg)`:
@@ -184,6 +222,8 @@ Pass a `gara.Config` struct to `gara.New(cfg)`:
 | `WriteTimeout` | No | `15s` | Write deadline applied to outgoing WebSocket frames |
 | `ReadDeadline` | No | `90s` | Read deadline for incoming WebSocket frames (refreshed on messages, ping frames, and pong frames) |
 | `PingInterval` | No | `30s` (or `ReadDeadline / 3` if smaller) | Interval between client-initiated WebSocket keep-alive ping frames (must be less than `ReadDeadline` when set) |
+| `AuthID` | No | `""` | Optional auth ID paired with `SecretText` to enable automatic incoming `Authorization` JWT validation and in-memory caching |
+| `SecretText` | No | `""` | Optional secret text paired with `AuthID` to enable automatic incoming `Authorization` JWT validation and in-memory caching (enabled only when both `AuthID` and `SecretText` are set) |
 
 ## Scaling, Reconnection, and Shutdown
 
