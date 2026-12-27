@@ -25,7 +25,8 @@ This document defines the architecture, protocol contracts, coding standards, an
 | Path | Responsibility |
 | --- | --- |
 | `gara.go` | Root `package gara` production implementation (public API, WebSocket tunnel client, wire protocol frames, `ResponseWriter`, config validation, request dispatch). May be split into cohesive files within `package gara` as the codebase grows while preserving the root package surface. |
-| `gara_test.go` | In-package unit tests for `package gara` (self-contained using `net/http/httptest` and mock WebSocket endpoints; no live Gara server required). |
+| `jwt.go` | Pure-stdlib JWT validation (`ValidateJWT`, `ErrJWT*` sentinel errors), thread-safe in-memory JWT token cache (`jwtTokenCache`), and `Authorization` token extraction in `package gara`. |
+| `gara_test.go` / `jwt_test.go` | In-package unit tests for `package gara` (self-contained using `net/http/httptest` and mock WebSocket endpoints; no live Gara server required). |
 | `tests/` | Live WebSocket integration tests (`package tests`) targeting a running Gara server (`go test -v -count=1 ./tests/...`): `helpers_test.go` (shared config, TCP check, WS dial/cleanup, ping/pong, log capture), `gara_client_test.go` (`*gara.Client` lifecycle tests), and `ws_connection_test.go` (raw WS/HTTP handshake and protocol validation tests). |
 | `go.mod` / `go.sum` | Go module definition and dependency checksums. |
 | `README.md` | Public documentation, Quick Start examples, Configuration Reference, and integration test instructions. |
@@ -53,10 +54,12 @@ All exported symbols in `package gara` form the library's public contract. Do no
 - `Handler`: `func(ctx context.Context, req *IncomingRequest, w *ResponseWriter)`
 - `Config`:
   - Required: `ServerWSURL`, `AppName`, `Handler`.
-  - Optional: `AppID`, `Headers`, `TLSClientConfig`, `ReconnectBase`, `ReconnectMax`, `WriteTimeout`, `ReadDeadline`, `PingInterval`.
+  - Optional: `AppID`, `Headers`, `TLSClientConfig`, `ReconnectBase`, `ReconnectMax`, `WriteTimeout`, `ReadDeadline`, `PingInterval`, `AuthID`, `SecretText`.
 - `Client`:
   - `New(cfg Config) (*Client, error)`
   - `(*Client).Run(ctx context.Context) error`
+  - `(*Client).ValidateToken(id string, timestamp int64, secret, token string) (bool, error)` — checks the client's in-memory JWT cache (including `exp` expiration check/eviction) before falling back to `ValidateJWT` and caching valid tokens.
+  - `(*Client).InvalidateToken(token string)` — removes a token from the client's in-memory JWT cache.
 - `ResponseWriter`:
   - `Header() http.Header`
   - `WriteHeader(statusCode int)`
@@ -64,6 +67,9 @@ All exported symbols in `package gara` form the library's public contract. Do no
   - `Flush() error`
   - `WriteStream(r io.Reader, chunkSize int) (int64, error)`
   - `WriteError(statusCode int, msg string)`
+- JWT Validation:
+  - `ValidateJWT(id string, timestamp int64, secret, token string) (bool, error)` — validates compact HMAC JWTs (`HS256`/`HS384`/`HS512`) signed with `id + strconv.FormatInt(timestamp, 10) + secret`, verifying constant-time signature, required `exp`, and optional `nbf` against `time.Now()`.
+  - Sentinel errors: `ErrJWTInvalid`, `ErrJWTInvalidSignature`, `ErrJWTExpired`, `ErrJWTNotValidYet`.
 
 ### Configuration Validation & Defaults (`gara.New`)
 - Reject empty/whitespace-only `ServerWSURL`, empty/whitespace-only `AppName`, or `nil` `Handler`.
@@ -98,6 +104,9 @@ Changes to wire framing, handshake behavior, or header conventions must remain s
   - Only process frames where `type == "http_request"` and `id != ""`. Log invalid JSON and continue without tearing down the session.
 - If `has_body == false`: dispatch the request immediately with `Body: nil`.
 - If `has_body == true`: hold the metadata and pair it with the immediately following `websocket.BinaryMessage`, copying the payload bytes before dispatching in a new goroutine. Log and ignore unexpected orphan binary frames.
+- **Special `/__logout` & Automatic JWT Auth**:
+  - Requests with `Path == "/__logout"` are handled internally before invoking `Handler`: extract any `Authorization` token (stripping optional case-insensitive `"Bearer "` prefix), evict it from the client's in-memory JWT cache, and respond `200 OK`.
+  - When both `Config.AuthID` (whitespace-trimmed in `New`, arbitrary non-empty string) and `Config.SecretText` are non-empty and an incoming request includes an `Authorization` header, validate the token via `(*Client).ValidateToken` using `Config.AuthID`, `req.StartTS`, and `Config.SecretText`. Reject invalid or expired tokens with `401 Unauthorized` via `rw.WriteError` without calling `Handler`; requests without an `Authorization` header pass through to `Handler`.
 
 ### Outgoing Tunnel Frames (Client -> Gara Server)
 - Responses use JSON control frames (`tunnelStreamFrame`: `type`, `id`, `status`, `headers`, `has_body`, `error`) paired with optional `websocket.BinaryMessage` frames when a chunk has non-empty bytes (`has_body: true`).
